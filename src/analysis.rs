@@ -1,11 +1,12 @@
-use crate::elf::ElfContext;
+use crate::elf::{ElfContext, RegionKind};
 use crate::mem::RemoteMem;
 use anyhow::Result;
+use cpp_demangle::Symbol as CppSymbol;
 use iced_x86::{Instruction, Mnemonic, OpKind, Register};
 use nix::libc::user_regs_struct;
 use rustc_demangle::try_demangle;
-use cpp_demangle::Symbol as CppSymbol;
 use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 
 const INFRA_SYMBOL_PREFIXES: [&str; 6] = [
     "__cxa_",
@@ -16,17 +17,9 @@ const INFRA_SYMBOL_PREFIXES: [&str; 6] = [
     "__do_global_dtors_aux",
 ];
 
-const INFRA_SYMBOL_EXACT: [&str; 3] = [
-    "__dso_handle",
-    "_DYNAMIC",
-    "_GLOBAL_OFFSET_TABLE_",
-];
+const INFRA_SYMBOL_EXACT: [&str; 3] = ["__dso_handle", "_DYNAMIC", "_GLOBAL_OFFSET_TABLE_"];
 
-const INFRA_CALLEE_MATCH: [&str; 3] = [
-    "deregister_tm_clones",
-    "register_tm_clones",
-    "__libc_start_main",
-];
+const INFRA_CALLEE_MATCH: [&str; 3] = ["deregister_tm_clones", "register_tm_clones", "__libc_start_main"];
 
 struct CallSignature {
     is_method: bool,
@@ -98,10 +91,63 @@ impl CallSignature {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct FnKey {
+    module: String,
+    addr: u64,
+}
+
+#[derive(Debug)]
+struct FunctionStats {
+    id: u32,
+    display_name: String,
+    raw_name: String,
+    synthetic: bool,
+    calls: u64,
+    max_depth: usize,
+    callers: HashSet<u32>,
+    callees: HashSet<u32>,
+}
+
+#[derive(Debug, Clone)]
+struct ObjectInfo {
+    id: u32,
+    class_name: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct StackFrame {
+    saved_rsp: u64,
+    fn_id: Option<u32>,
+}
+
+enum CallKind {
+    Direct,
+    Indirect,
+    Virtual,
+    External,
+}
+
+struct ResolvedFunction {
+    key: FnKey,
+    raw_name: String,
+    demangled: String,
+    module: String,
+    is_external_plt: bool,
+    in_main_binary: bool,
+    offset_in_fn: u64,
+}
+
 pub struct Analyzer<'a> {
     elf: &'a ElfContext,
     mem: &'a RemoteMem,
-    call_stack: RefCell<Vec<u64>>,
+    call_stack: RefCell<Vec<StackFrame>>,
+    next_fn_id: RefCell<u32>,
+    fn_index: RefCell<HashMap<FnKey, u32>>,
+    fn_stats: RefCell<HashMap<u32, FunctionStats>>,
+    next_obj_id: RefCell<u32>,
+    objects: RefCell<HashMap<u64, ObjectInfo>>,
+    seq_counter: RefCell<u64>,
 }
 
 impl<'a> Analyzer<'a> {
@@ -110,6 +156,12 @@ impl<'a> Analyzer<'a> {
             elf,
             mem,
             call_stack: RefCell::new(Vec::new()),
+            next_fn_id: RefCell::new(1),
+            fn_index: RefCell::new(HashMap::new()),
+            fn_stats: RefCell::new(HashMap::new()),
+            next_obj_id: RefCell::new(1),
+            objects: RefCell::new(HashMap::new()),
+            seq_counter: RefCell::new(0),
         }
     }
 
@@ -117,7 +169,311 @@ impl<'a> Analyzer<'a> {
         self.elf.is_in_main_binary(rip)
     }
 
-    pub fn flush(&self) {}
+    pub fn flush(&self) {
+        let stats_map = self.fn_stats.borrow();
+        if stats_map.is_empty() {
+            return;
+        }
+
+        println!("--------------------------------------------------------------------------------");
+        println!("Dynamic call graph (functions with at least 1 call):");
+
+        let mut stats: Vec<&FunctionStats> = stats_map.values().collect();
+        stats.sort_by_key(|s| s.id);
+
+        for s in stats {
+            println!(
+                "  F{}: {} (calls: {}, max_depth: {})",
+                s.id, s.display_name, s.calls, s.max_depth
+            );
+
+            if !s.callees.is_empty() {
+                let mut callees: Vec<u32> = s.callees.iter().copied().collect();
+                callees.sort_unstable();
+                print!("    calls -> ");
+                for (i, id) in callees.iter().enumerate() {
+                    if i > 0 {
+                        print!(", ");
+                    }
+                    print!("F{}", id);
+                }
+                println!();
+            }
+
+            if !s.callers.is_empty() {
+                let mut callers: Vec<u32> = s.callers.iter().copied().collect();
+                callers.sort_unstable();
+                print!("    called by <- ");
+                for (i, id) in callers.iter().enumerate() {
+                    if i > 0 {
+                        print!(", ");
+                    }
+                    print!("F{}", id);
+                }
+                println!();
+            }
+        }
+    }
+
+    fn next_seq(&self) -> u64 {
+        let mut counter = self.seq_counter.borrow_mut();
+        *counter += 1;
+        *counter
+    }
+
+    fn update_stack_depth(&self, current_rsp: u64) {
+        let mut stack = self.call_stack.borrow_mut();
+        while let Some(frame) = stack.last() {
+            if current_rsp > frame.saved_rsp {
+                stack.pop();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn resolve_function(&self, runtime_addr: u64) -> ResolvedFunction {
+        if let Some(sym) = self.elf.resolve_symbol(runtime_addr) {
+            let static_addr = self.elf.to_static_addr(runtime_addr);
+            let offset_in_fn = static_addr.saturating_sub(sym.addr);
+            let raw_name = sym.name.clone();
+            let demangled = self.format_symbol(&raw_name);
+            let module = self.elf.main_binary_name().to_string();
+            let key = FnKey {
+                module: module.clone(),
+                addr: sym.addr,
+            };
+            return ResolvedFunction {
+                key,
+                raw_name,
+                demangled,
+                module,
+                is_external_plt: false,
+                in_main_binary: true,
+                offset_in_fn,
+            };
+        }
+
+        if let Some((module, offset)) = self.elf.resolve_module(runtime_addr) {
+            let raw_name = format!("{}+{:#x}", module, offset);
+            let demangled = self.format_symbol(&raw_name);
+            let module_string = module.to_string();
+            let key = FnKey {
+                module: module_string.clone(),
+                addr: offset,
+            };
+            let in_main = module == self.elf.main_binary_name();
+            return ResolvedFunction {
+                key,
+                raw_name,
+                demangled,
+                module: module_string,
+                is_external_plt: !in_main,
+                in_main_binary: in_main,
+                offset_in_fn: 0,
+            };
+        }
+
+        if let Some(sec) = self.elf.resolve_section(runtime_addr) {
+            let module = self.elf.main_binary_name().to_string();
+            let static_addr = self.elf.to_static_addr(runtime_addr);
+            let is_external_plt = sec.name == ".plt" || sec.name == ".plt.got";
+            let raw_name = if is_external_plt {
+                "<external@plt>".to_string()
+            } else {
+                format!("{}+{:#x}", module, static_addr)
+            };
+            let demangled = self.format_symbol(&raw_name);
+            let key = FnKey {
+                module: module.clone(),
+                addr: static_addr,
+            };
+            return ResolvedFunction {
+                key,
+                raw_name,
+                demangled,
+                module,
+                is_external_plt,
+                in_main_binary: true,
+                offset_in_fn: 0,
+            };
+        }
+
+        let module = "<unknown>".to_string();
+        let raw_name = "<unknown>".to_string();
+        ResolvedFunction {
+            key: FnKey {
+                module: module.clone(),
+                addr: runtime_addr,
+            },
+            raw_name: raw_name.clone(),
+            demangled: raw_name,
+            module,
+            is_external_plt: false,
+            in_main_binary: false,
+            offset_in_fn: 0,
+        }
+    }
+
+    fn intern_function(&self, key: FnKey, raw_name: &str, demangled: &str) -> u32 {
+        let id = {
+            let mut index = self.fn_index.borrow_mut();
+            if let Some(&id) = index.get(&key) {
+                id
+            } else {
+                let mut next = self.next_fn_id.borrow_mut();
+                let id = *next;
+                *next += 1;
+                index.insert(key, id);
+                id
+            }
+        };
+
+        let mut stats_map = self.fn_stats.borrow_mut();
+        let entry = stats_map.entry(id).or_insert_with(|| {
+            let synthetic = raw_name.starts_with('<') || raw_name.contains("+0x");
+            let display_name = if !demangled.is_empty() {
+                demangled.to_string()
+            } else {
+                raw_name.to_string()
+            };
+            FunctionStats {
+                id,
+                display_name,
+                raw_name: raw_name.to_string(),
+                synthetic,
+                calls: 0,
+                max_depth: 0,
+                callers: HashSet::new(),
+                callees: HashSet::new(),
+            }
+        });
+
+        if entry.synthetic && !raw_name.starts_with('<') && !demangled.is_empty() {
+            entry.display_name = demangled.to_string();
+            entry.raw_name = raw_name.to_string();
+            entry.synthetic = false;
+        }
+
+        id
+    }
+
+    fn record_call_stats(&self, caller_id: Option<u32>, callee_id: u32, depth_after_call: usize) {
+        let mut stats_map = self.fn_stats.borrow_mut();
+
+        if let Some(callee_stats) = stats_map.get_mut(&callee_id) {
+            callee_stats.calls += 1;
+            if depth_after_call > callee_stats.max_depth {
+                callee_stats.max_depth = depth_after_call;
+            }
+        }
+
+        if let Some(caller_id) = caller_id {
+            if let Some(caller_stats) = stats_map.get_mut(&caller_id) {
+                caller_stats.callees.insert(callee_id);
+            }
+            if let Some(callee_stats) = stats_map.get_mut(&callee_id) {
+                callee_stats.callers.insert(caller_id);
+            }
+        }
+    }
+
+    fn get_or_create_object(&self, addr: u64, class_hint: Option<&str>) -> Option<ObjectInfo> {
+        if addr == 0 {
+            return None;
+        }
+
+        let region = self.elf.classify_addr(addr)?;
+        match region {
+            RegionKind::MainText | RegionKind::MainRoData | RegionKind::Anonymous => {
+                return None;
+            }
+            RegionKind::Stack
+            | RegionKind::Heap
+            | RegionKind::MainData
+            | RegionKind::MainOther
+            | RegionKind::OtherModule { .. } => {}
+        }
+
+        let mut objects = self.objects.borrow_mut();
+        if let Some(info) = objects.get_mut(&addr) {
+            if info.class_name.is_none() {
+                if let Some(hint) = class_hint {
+                    let trimmed = hint.trim();
+                    if !trimmed.is_empty() {
+                        info.class_name = Some(trimmed.to_string());
+                    }
+                }
+            }
+            return Some(info.clone());
+        }
+
+        let mut next = self.next_obj_id.borrow_mut();
+        let id = *next;
+        *next += 1;
+
+        let class_name = class_hint.and_then(|h| {
+            let trimmed = h.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        });
+
+        let info = ObjectInfo { id, class_name };
+        objects.insert(addr, info.clone());
+        Some(info)
+    }
+
+    fn object_label(info: &ObjectInfo) -> String {
+        if let Some(ref class_name) = info.class_name {
+            format!("{}#{}", class_name, info.id)
+        } else {
+            format!("obj#{}", info.id)
+        }
+    }
+
+    fn format_object_with_location(info: &ObjectInfo, addr: u64, regs: &user_regs_struct) -> String {
+        let loc = Self::format_stack_location(addr, regs);
+        format!("{}{}", Self::object_label(info), loc)
+    }
+
+    fn base_type_from_decl(ty: &str) -> Option<String> {
+        let mut s = ty.trim();
+        if s.is_empty() {
+            return None;
+        }
+
+        if let Some(stripped) = s.strip_prefix("const ") {
+            s = stripped.trim();
+        }
+        if let Some(stripped) = s.strip_prefix("volatile ") {
+            s = stripped.trim();
+        }
+
+        let mut end = s.len();
+        while end > 0 {
+            let c = s.as_bytes()[end - 1] as char;
+            if c == '*' || c == '&' || c.is_whitespace() {
+                end -= 1;
+            } else {
+                break;
+            }
+        }
+        if end == 0 {
+            return None;
+        }
+        let core = &s[..end];
+
+        let after_ns = core.rsplit("::").next().unwrap_or(core);
+        let base = after_ns.split_whitespace().last().unwrap_or(after_ns);
+        if base.is_empty() {
+            None
+        } else {
+            Some(base.to_string())
+        }
+    }
 
     fn format_symbol(&self, name: &str) -> String {
         if let Ok(d) = try_demangle(name) {
@@ -129,17 +485,6 @@ impl<'a> Analyzer<'a> {
             }
         }
         name.to_string()
-    }
-
-    fn update_stack_depth(&self, current_rsp: u64) {
-        let mut stack = self.call_stack.borrow_mut();
-        while let Some(&saved_rsp) = stack.last() {
-            if current_rsp > saved_rsp {
-                stack.pop();
-            } else {
-                break;
-            }
-        }
     }
 
     fn is_infra_callee(raw_name: &str, demangled: &str) -> bool {
@@ -205,51 +550,26 @@ impl<'a> Analyzer<'a> {
             return Ok(());
         }
 
-        let caller_sym_opt = self.elf.resolve_symbol(regs.rip);
-        let mut call_site_suffix = String::new();
-
-        if let Some(caller_sym) = caller_sym_opt {
-            let caller_name = self.format_symbol(&caller_sym.name);
-            if Self::is_infra_caller(&caller_sym.name, &caller_name) {
-                return Ok(());
-            }
-            let static_rip = self.elf.to_static_addr(regs.rip);
-            let offset = static_rip.saturating_sub(caller_sym.addr);
-            call_site_suffix = if offset > 0 {
-                format!(" @ {}+{:#x}", caller_name, offset)
-            } else {
-                format!(" @ {}", caller_name)
-            };
-        }
-
-        let (raw_name, is_external_plt) = if let Some(sym) = self.elf.resolve_symbol(target_addr) {
-            (sym.name.clone(), false)
-        } else if let Some((module, offset)) = self.elf.resolve_module(target_addr) {
-            (format!("{} + {:#x}", module, offset), false)
-        } else if let Some(sec) = self.elf.resolve_section(target_addr) {
-            if sec.name == ".plt" || sec.name == ".plt.got" {
-                ("<external@plt>".to_string(), true)
-            } else {
-                ("<unknown>".to_string(), false)
-            }
-        } else {
-            ("<unknown>".to_string(), false)
+        let seq = self.next_seq();
+        let depth = {
+            let stack = self.call_stack.borrow();
+            stack.len()
         };
 
-        let demangled = self.format_symbol(&raw_name);
-
-        if Self::is_infra_callee(&raw_name, &demangled) {
+        let caller_fn = self.resolve_function(regs.rip);
+        if Self::is_infra_caller(&caller_fn.raw_name, &caller_fn.demangled) {
             return Ok(());
         }
 
-        enum CallKind {
-            Direct,
-            Indirect,
-            Virtual,
+        let callee_fn = self.resolve_function(target_addr);
+        if Self::is_infra_callee(&callee_fn.raw_name, &callee_fn.demangled) {
+            return Ok(());
         }
 
-        let call_kind = if is_indirect {
-            if !is_external_plt && demangled.contains("::") && !raw_name.contains("unknown") {
+        let call_kind = if callee_fn.is_external_plt || (!callee_fn.in_main_binary) {
+            CallKind::External
+        } else if is_indirect {
+            if callee_fn.demangled.contains("::") && !callee_fn.raw_name.contains("unknown") {
                 CallKind::Virtual
             } else {
                 CallKind::Indirect
@@ -258,33 +578,78 @@ impl<'a> Analyzer<'a> {
             CallKind::Direct
         };
 
-        let prefix = match call_kind {
-            CallKind::Direct => "",
-            CallKind::Indirect => "[INDIRECT] ",
-            CallKind::Virtual => "[VIRTUAL] ",
+        let caller_id = Some(self.intern_function(
+            FnKey {
+                module: caller_fn.key.module.clone(),
+                addr: caller_fn.key.addr,
+            },
+            &caller_fn.raw_name,
+            &caller_fn.demangled,
+        ));
+        let callee_id = self.intern_function(
+            FnKey {
+                module: callee_fn.key.module.clone(),
+                addr: callee_fn.key.addr,
+            },
+            &callee_fn.raw_name,
+            &callee_fn.demangled,
+        );
+
+        self.record_call_stats(caller_id, callee_id, depth + 1);
+
+        let args_fmt = self.format_args(regs, &callee_fn.demangled);
+
+        let mut call_site_suffix = String::new();
+        if !caller_fn.raw_name.starts_with('<') && !caller_fn.demangled.is_empty() {
+            if caller_fn.offset_in_fn > 0 {
+                call_site_suffix =
+                    format!(" @ {}+{:#x}", caller_fn.demangled, caller_fn.offset_in_fn);
+            } else {
+                call_site_suffix = format!(" @ {}", caller_fn.demangled);
+            }
+        } else if caller_fn.raw_name.starts_with('<') && !caller_fn.demangled.is_empty() {
+            call_site_suffix = format!(" @ {}", caller_fn.demangled);
+        } else if !caller_fn.raw_name.is_empty() && caller_fn.raw_name != "<unknown>" {
+            call_site_suffix = format!(" @ {}", caller_fn.raw_name);
+        }
+
+        let kind_str = match call_kind {
+            CallKind::Direct => "DIR",
+            CallKind::Indirect => "IND",
+            CallKind::Virtual => "VIR",
+            CallKind::External => "EXT",
         };
 
-        let args_fmt = self.format_args(regs, &demangled);
-
-        let mut stack = self.call_stack.borrow_mut();
-        let depth = stack.len();
-
-        let indent = if depth > 0 {
-            format!("{}|-> ", "    ".repeat(depth - 1))
-        } else {
-            "[+] ".to_string()
+        let callee_label = {
+            let stats_map = self.fn_stats.borrow();
+            if let Some(stats) = stats_map.get(&callee_id) {
+                format!("F{}: {}", stats.id, stats.display_name)
+            } else {
+                callee_fn.demangled.clone()
+            }
         };
+
+        let indent = "    ".repeat(depth);
 
         if args_fmt.is_empty() {
-            println!("{}{}{}{}", indent, prefix, demangled, call_site_suffix);
+            println!(
+                "[{seq:04}] {:>2} {:<3} {}{}{}",
+                depth, kind_str, indent, callee_label, call_site_suffix
+            );
         } else {
             println!(
-                "{}{}{}({}){}",
-                indent, prefix, demangled, args_fmt, call_site_suffix
+                "[{seq:04}] {:>2} {:<3} {}{}({}){}",
+                depth, kind_str, indent, callee_label, args_fmt, call_site_suffix
             );
         }
 
-        stack.push(regs.rsp.saturating_sub(8));
+        {
+            let mut stack = self.call_stack.borrow_mut();
+            stack.push(StackFrame {
+                saved_rsp: regs.rsp.saturating_sub(8),
+                fn_id: Some(callee_id),
+            });
+        }
 
         Ok(())
     }
@@ -303,9 +668,15 @@ impl<'a> Analyzer<'a> {
 
         if sig.is_method {
             let this_val = arg_regs[0];
-            let class_name = sig.class_name.as_deref().unwrap_or("this");
-            let loc = Self::format_stack_location(this_val, regs);
-            parts.push(format!("this={}*{}", class_name, loc));
+            let class_hint = sig.class_name.as_deref();
+            if let Some(info) = self.get_or_create_object(this_val, class_hint) {
+                let formatted = Self::format_object_with_location(&info, this_val, regs);
+                parts.push(format!("this={}", formatted));
+            } else {
+                let class_name = sig.class_name.as_deref().unwrap_or("this");
+                let loc = Self::format_stack_location(this_val, regs);
+                parts.push(format!("this={}{}", class_name, loc));
+            }
         }
 
         let mut reg_index = if sig.is_method { 1usize } else { 0usize };
@@ -355,8 +726,14 @@ impl<'a> Analyzer<'a> {
                 }
             }
 
+            let class_hint = Self::base_type_from_decl(ty_trim);
+            if let Some(info) = self.get_or_create_object(val, class_hint.as_deref()) {
+                let formatted = Self::format_object_with_location(&info, val, regs);
+                return format!("{}={}", label, formatted);
+            }
+
             let loc = Self::format_stack_location(val, regs);
-            return format!("{}={}*{}", label, ty_trim, loc);
+            return format!("{}={}{}", label, ty_trim, loc);
         }
 
         if ty_trim.contains("int")
@@ -445,6 +822,20 @@ impl<'a> Analyzer<'a> {
             }
         }
 
+        for (i, &val) in arg_regs.iter().enumerate() {
+            if selected[i] || val == 0 {
+                continue;
+            }
+            if let Some(info) = self.get_or_create_object(val, None) {
+                let label = Self::object_label(&info);
+                parts.push(format!("arg{}={}", i, label));
+                selected[i] = true;
+                if parts.len() >= 2 {
+                    break;
+                }
+            }
+        }
+
         parts.join(", ")
     }
 
@@ -505,18 +896,14 @@ impl<'a> Analyzer<'a> {
         }
     }
 
-    fn resolve_memory_operand_address(
-        &self,
-        regs: &user_regs_struct,
-        instr: &Instruction,
-    ) -> u64 {
+    fn resolve_memory_operand_address(&self, regs: &user_regs_struct, instr: &Instruction) -> u64 {
         if instr.is_ip_rel_memory_operand() {
             return instr.ip_rel_memory_address();
         }
         let base_reg = instr.memory_base();
         let index_reg = instr.memory_index();
         let scale = instr.memory_index_scale();
-        let displ = instr.memory_displacement64();
+               let displ = instr.memory_displacement64();
         let base_val = if base_reg == Register::None {
             0
         } else {

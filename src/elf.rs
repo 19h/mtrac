@@ -15,7 +15,7 @@ pub struct SectionInfo {
     pub name: String,
     pub start: u64,
     pub end: u64,
-    pub _kind: SectionKind,
+    pub kind: SectionKind,
 }
 
 #[derive(Debug, Clone)]
@@ -25,6 +25,18 @@ pub struct MemoryMap {
     pub perms: String,
     pub offset: u64,
     pub pathname: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RegionKind {
+    Stack,
+    Heap,
+    MainText,
+    MainData,
+    MainRoData,
+    MainOther,
+    OtherModule { pathname: String },
+    Anonymous,
 }
 
 pub struct ElfContext {
@@ -77,7 +89,7 @@ impl ElfContext {
                     name: name.to_string(),
                     start: section.address(),
                     end: section.address() + section.size(),
-                    _kind: section.kind(),
+                    kind: section.kind(),
                 });
             }
         }
@@ -160,11 +172,7 @@ impl ElfContext {
     pub fn is_in_main_binary(&self, runtime_addr: u64) -> bool {
         for map in &self.maps {
             if runtime_addr >= map.start && runtime_addr < map.end {
-                if let Some(name) = self
-                    .main_binary_path
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                {
+                if let Some(name) = self.main_binary_path.file_name().and_then(|s| s.to_str()) {
                     if map.pathname.contains(name) {
                         return true;
                     }
@@ -191,9 +199,7 @@ impl ElfContext {
         let idx = self.symbols.partition_point(|s| s.addr <= static_addr);
         if idx > 0 {
             let sym = &self.symbols[idx - 1];
-            if static_addr >= sym.addr
-                && static_addr < sym.addr + std::cmp::max(sym.size, 1)
-            {
+            if static_addr >= sym.addr && static_addr < sym.addr + std::cmp::max(sym.size, 1) {
                 return Some(sym);
             }
         }
@@ -208,5 +214,55 @@ impl ElfContext {
             }
         }
         None
+    }
+
+    pub fn main_binary_name(&self) -> &str {
+        self.main_binary_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+    }
+
+    pub fn classify_addr(&self, runtime_addr: u64) -> Option<RegionKind> {
+        let map = self
+            .maps
+            .iter()
+            .find(|m| runtime_addr >= m.start && runtime_addr < m.end)?;
+
+        let path = map.pathname.as_str();
+
+        if path.contains("[stack]") {
+            return Some(RegionKind::Stack);
+        }
+        if path.contains("[heap]") {
+            return Some(RegionKind::Heap);
+        }
+
+        if path.is_empty() || path.starts_with('[') {
+            return Some(RegionKind::Anonymous);
+        }
+
+        if let Some(name) = self
+            .main_binary_path
+            .file_name()
+            .and_then(|s| s.to_str())
+        {
+            if !name.is_empty() && path.contains(name) {
+                if let Some(sec) = self.resolve_section(runtime_addr) {
+                    if sec.name == ".text" {
+                        return Some(RegionKind::MainText);
+                    }
+                    if sec.name.contains("rodata") {
+                        return Some(RegionKind::MainRoData);
+                    }
+                    return Some(RegionKind::MainData);
+                }
+                return Some(RegionKind::MainOther);
+            }
+        }
+
+        Some(RegionKind::OtherModule {
+            pathname: path.to_string(),
+        })
     }
 }

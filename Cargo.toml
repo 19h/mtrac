@@ -12,3 +12,4 @@ clap = { version = "4.4", features = ["derive"] }
 libc = "0.2"
 memmap2 = "0.9"
 rustc-demangle = "0.1"
+cpp_demangle = "0.4"

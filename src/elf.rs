@@ -1,4 +1,4 @@
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result};
 use object::{Object, ObjectSection, ObjectSymbol, SectionKind};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -15,7 +15,7 @@ pub struct SectionInfo {
     pub name: String,
     pub start: u64,
     pub end: u64,
-    pub kind: SectionKind,
+    pub _kind: SectionKind,
 }
 
 #[derive(Debug, Clone)]
@@ -44,7 +44,6 @@ impl ElfContext {
         let is_pie = obj_file.kind() == object::ObjectKind::Dynamic;
 
         let mut symbols = Vec::new();
-        // Load static symbols
         for sym in obj_file.symbols() {
             if let Ok(name) = sym.name() {
                 if !name.is_empty() {
@@ -56,7 +55,6 @@ impl ElfContext {
                 }
             }
         }
-        // Load dynamic symbols (often needed for stripped binaries or PLT resolution)
         for sym in obj_file.dynamic_symbols() {
             if let Ok(name) = sym.name() {
                 if !name.is_empty() {
@@ -69,7 +67,6 @@ impl ElfContext {
             }
         }
 
-        // Sort and deduplicate
         symbols.sort_by_key(|s| s.addr);
         symbols.dedup_by(|a, b| a.addr == b.addr && a.name == b.name);
 
@@ -80,7 +77,7 @@ impl ElfContext {
                     name: name.to_string(),
                     start: section.address(),
                     end: section.address() + section.size(),
-                    kind: section.kind(),
+                    _kind: section.kind(),
                 });
             }
         }
@@ -106,18 +103,21 @@ impl ElfContext {
 
         let mut maps = Vec::new();
         for line in content.lines() {
-            // Format: 55a4321000-55a4322000 r--p 00000000 08:01 12345 /path/to/file
             let parts: Vec<&str> = line.split_whitespace().collect();
-            if parts.len() < 6 { continue; }
+            if parts.len() < 6 {
+                continue;
+            }
 
             let range_parts: Vec<&str> = parts[0].split('-').collect();
-            if range_parts.len() != 2 { continue; }
+            if range_parts.len() != 2 {
+                continue;
+            }
 
             let start = u64::from_str_radix(range_parts[0], 16)?;
             let end = u64::from_str_radix(range_parts[1], 16)?;
             let perms = parts[1].to_string();
             let offset = u64::from_str_radix(parts[2], 16)?;
-            let pathname = parts[5..].join(" "); // Handle spaces in path
+            let pathname = parts[5..].join(" ");
 
             maps.push(MemoryMap {
                 start,
@@ -131,27 +131,21 @@ impl ElfContext {
     }
 
     fn find_load_base(maps: &[MemoryMap], binary_path: &Path) -> Result<u64> {
-        let binary_name = binary_path.file_name()
+        let binary_name = binary_path
+            .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("");
 
-        // Find the first executable mapping for the binary
         for map in maps {
             if map.pathname.contains(binary_name) && map.perms.contains('x') {
-                // For PIE, the load base is the start of the first mapping usually (or calculated via offset).
-                // But typically for the main binary, the first mapping (even if r--) is the base.
-                // Let's find the very first mapping for this file.
                 return Ok(map.start.wrapping_sub(map.offset));
             }
         }
-
-        // Fallback: find *any* mapping
         for map in maps {
             if map.pathname.contains(binary_name) {
                 return Ok(map.start);
             }
         }
-
         Ok(0)
     }
 
@@ -166,9 +160,11 @@ impl ElfContext {
     pub fn is_in_main_binary(&self, runtime_addr: u64) -> bool {
         for map in &self.maps {
             if runtime_addr >= map.start && runtime_addr < map.end {
-                // Check if it matches our binary path
-                // We use a loose contains check because /proc/maps paths can be weird (deleted, symlinks)
-                if let Some(name) = self.main_binary_path.file_name().and_then(|s| s.to_str()) {
+                if let Some(name) = self
+                    .main_binary_path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                {
                     if map.pathname.contains(name) {
                         return true;
                     }
@@ -195,7 +191,9 @@ impl ElfContext {
         let idx = self.symbols.partition_point(|s| s.addr <= static_addr);
         if idx > 0 {
             let sym = &self.symbols[idx - 1];
-            if static_addr >= sym.addr && static_addr < sym.addr + std::cmp::max(sym.size, 1) {
+            if static_addr >= sym.addr
+                && static_addr < sym.addr + std::cmp::max(sym.size, 1)
+            {
                 return Some(sym);
             }
         }

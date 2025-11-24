@@ -12,8 +12,6 @@ use std::path::Path;
 pub fn trace_command(path: &Path, args: &[String]) -> Result<()> {
     match unsafe { fork() }? {
         ForkResult::Parent { child } => {
-            // Parent process: Tracer
-
             match waitpid(child, None)? {
                 WaitStatus::Stopped(_, nix::sys::signal::Signal::SIGTRAP) => {}
                 status => return Err(anyhow::anyhow!("Unexpected wait status: {:?}", status)),
@@ -24,20 +22,24 @@ pub fn trace_command(path: &Path, args: &[String]) -> Result<()> {
             let mem = RemoteMem::new(child);
             let analyzer = Analyzer::new(&elf_ctx, &mem);
 
-            println!("Attached to process {}. Load Base: {:#x}", child, elf_ctx.to_static_addr(0));
+            println!(
+                "Attached to process {}. Load Base: {:#x}",
+                child,
+                elf_ctx.to_static_addr(0)
+            );
             println!("--------------------------------------------------------------------------------");
 
             loop {
                 let regs = ptrace::getregs(child).context("Failed to get regs")?;
 
-                // Optimization: Only decode and analyze if we are in the main binary
                 if analyzer.should_trace(regs.rip) {
                     let code_bytes = match mem.read(regs.rip, 15) {
                         Ok(b) => b,
                         Err(_) => break,
                     };
 
-                    let mut decoder = Decoder::with_ip(64, &code_bytes, regs.rip, DecoderOptions::NONE);
+                    let mut decoder =
+                        Decoder::with_ip(64, &code_bytes, regs.rip, DecoderOptions::NONE);
                     let instr = decoder.decode();
 
                     if let Err(e) = analyzer.analyze(&regs, &instr) {
@@ -61,7 +63,6 @@ pub fn trace_command(path: &Path, args: &[String]) -> Result<()> {
                         if sig == nix::sys::signal::Signal::SIGTRAP {
                             continue;
                         } else {
-                            // Pass signals? For now, just break/log
                             println!("Process received signal {:?}", sig);
                             break;
                         }
@@ -82,7 +83,6 @@ pub fn trace_command(path: &Path, args: &[String]) -> Result<()> {
             }
 
             execv(&c_path, &c_args).expect("execv failed");
-            panic!("execv failed");
         }
     }
 

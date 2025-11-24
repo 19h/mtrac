@@ -12,7 +12,7 @@ impl RemoteMem {
         Self { pid }
     }
 
-    /// Reads a specific number of bytes from the remote process at the given address.
+        /// Reads a specific number of bytes from the remote process at the given address.
     pub fn read(&self, addr: u64, len: usize) -> Result<Vec<u8>> {
         let mut buf = vec![0u8; len];
         let local_iov = IoSliceMut::new(&mut buf);
@@ -22,11 +22,8 @@ impl RemoteMem {
         };
 
         let bytes_read = process_vm_readv(self.pid, &mut [local_iov], &[remote_iov])?;
-        
+
         if bytes_read != len {
-            // It's possible to read fewer bytes if we hit a page boundary or unmapped memory.
-            // For instruction decoding, we usually need the full buffer or at least enough for the instruction.
-            // We truncate to what we got.
             buf.truncate(bytes_read);
         }
 
